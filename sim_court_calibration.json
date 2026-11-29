@@ -5,47 +5,54 @@
   ],
   "corners": [
     [
-      0.0,
-      544.0
+      365.50164794921875,
+      363.9025573730469
     ],
     [
-      1279.0,
-      568.0
+      892.3471069335938,
+      365.44012451171875
     ],
     [
-      1279.0,
-      719.0
+      5342.8828125,
+      1661.7010498046875
     ],
     [
-      0.0,
-      719.0
+      -5452.654296875,
+      2065.906494140625
     ]
   ],
+  "occluder_y": null,
   "lab_median": [
-    138.0,
+    139.0,
     135.0,
-    80.0
+    82.0
   ],
   "court_hue": 107,
-  "court_sat": 171.0,
-  "floor_top_y": 529,
-  "floor_area_pct": 37.3,
-  "surface_agreement_pct": 100.0,
-  "surface_recall_pct": 63.0,
-  "line_support_pct": 5.0,
-  "ankle_containment_pct": 31.5,
-  "confidence_pct": 78.1,
-  "solver_mode": "floor_hull",
-  "method": "court_geometry_ai_floor_hull",
+  "court_sat": 168.0,
+  "floor_top_y": 349,
+  "floor_area_pct": 44.2,
+  "surface_agreement_pct": 83.7,
+  "surface_recall_pct": 88.0,
+  "line_support_pct": 86.0,
+  "ankle_containment_pct": 92.7,
+  "confidence_pct": 97.1,
+  "solver_mode": "low_baseline",
+  "players_inside_pct": 50.0,
+  "floor_bottom_y": null,
+  "occluder_bottom_y": null,
+  "method": "court_geometry_ai_low_baseline",
   "engine": "CourtGeometryAI (Surface + 2-VP RANSAC + Pose-Ankle Hull)",
   "angle": "Baseline",
   "frames_used": 15,
-  "ankle_seeds": 18,
-  "solve_ms": 1397.2,
-  "vp_long": null,
+  "ankle_seeds": 23,
+  "solve_ms": 2488.7,
+  "vp_long": [
+    640.9,
+    297.2
+  ],
   "vp_trans": null,
-  "detection_s": 2.7,
+  "detection_s": 5.3,
   "confirmed_by": "auto (no input for 3 s)",
-  "confirmed_at": "2026-11-26T19:32:03",
+  "confirmed_at": "2026-11-27T12:45:13",
   "source_label": "SIM LOOP: clean_padel_match.mp4"
 }

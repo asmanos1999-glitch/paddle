@@ -56,6 +56,14 @@ FULL_COURT_CORNERS_M = np.array([
 HANDLE_LABELS = ("TL", "TR", "BR", "BL", "NET-L", "NET-R")
 KCONF = 0.35
 DEFAULT_LEG_TORSO_RATIO = 1.68
+NET_HEIGHT_M = 0.90                 # padel net: 0.88 m at the centre, 0.92 m at the posts
+# Stature projection (body proportions of the YOLOv8-pose keypoints, measured on unoccluded court players):
+ANKLE_TORSO_RATIO = 1.51            # (ankle row - hip row) / (hip row - shoulder row), median of standing players
+HEAD_TORSO_RATIO = 0.72             # (shoulder row - top of the box) / torso, used when the hips are hidden
+SOLE_TORSO_RATIO = 0.27             # the box bottom (shoe sole) sits this many torso lengths below the ankles
+FOOT_BELOW_ANKLE = 0.022            # ground contact = ankle row + this share of the box height (as "ankle" method)
+CLIPPED_BOX_FULL_HEIGHT = 1.45      # a box cut at the net tape shows ~2/3 of the body: full height = 1.45 x visible
+FAR_PLAYER_STATURE_M = 1.70         # stature used for the smallest pixel height a far-court player can have
 
 
 # =====================================================================
@@ -66,19 +74,29 @@ class OVYolo:
     NMS. Skips the Ultralytics predict wrapper, which costs ~8-10 ms of Python / torch overhead per call on CPU.
     Works with static rectangular inputs (e.g. 288x480 = a 16:9 frame without square letterbox padding)."""
 
-    def __init__(self, model_dir, task="detect"):
+    def __init__(self, model_dir, task="detect", device="CPU"):
         import glob
         import openvino as ov
         xmls = sorted(glob.glob(os.path.join(model_dir, "*.xml")))
         if not xmls:
             raise FileNotFoundError(f"no OpenVINO model in {model_dir}")
         self.task = task
+        self.device = str(device or "CPU").upper()
         core = ov.Core()
         model = core.read_model(xmls[0])
         if model.input(0).get_partial_shape().is_dynamic:      # dynamic export -> fix to its metadata size
             sz = PoseCourtDetector._openvino_imgsz(model_dir) or 192
             model.reshape({model.input(0).get_any_name(): [1, 3, int(sz), int(sz)]})
-        self.compiled = core.compile_model(model, "CPU", {"PERFORMANCE_HINT": "LATENCY"})
+        cfg = {"PERFORMANCE_HINT": "LATENCY"}
+        if self.device != "CPU":
+            # GPU kernels are compiled once and cached on disk: later starts load in ~1 s instead of 10-20 s.
+            cache = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ov_cache")
+            try:
+                os.makedirs(cache, exist_ok=True)
+                cfg["CACHE_DIR"] = cache
+            except OSError:
+                pass
+        self.compiled = core.compile_model(model, self.device, cfg)
         shp = self.compiled.input(0).get_shape()
         self.in_h, self.in_w = int(shp[2]), int(shp[3])
         self.req = self.compiled.create_infer_request()
@@ -149,6 +167,7 @@ class OVYolo:
 
 
 class PoseCourtDetector:
+    DET_FLOOR = 0.12                 # lowest person score the model returns (far-court high-sensitivity zone)
     """Combines full-frame YOLOv8n detection (high recall on occluded far-court players +
     COCO sports-ball class 32) with batched YOLOv8n-pose crop inference (4x resolution on
     ankles 15, 16 and hip/shoulder keypoints). Falls back gracefully if one weight is absent."""
@@ -158,13 +177,35 @@ class PoseCourtDetector:
     POSE_JUMP_FRAC = 0.25          # box centre moved > 25% of its height since the last pose -> fresh pose
     KP_EMA_ALPHA = 0.65            # keypoint temporal smoothing (weight of the new measurement)
 
-    def __init__(self, app_dir=None, model_path="yolov8n.pt", imgsz=640, conf=0.26, crop_size=192, backend="auto"):
+    PROVIDERS = ("openvino-cpu", "openvino-gpu", "cuda-fp16", "cuda-fp32", "pytorch-cpu")
+
+    def __init__(self, app_dir=None, model_path="yolov8n.pt", imgsz=640, conf=0.26, crop_size=192, backend="auto",
+                 provider=None):
         self.app_dir = app_dir or os.path.dirname(os.path.abspath(__file__))
         self.imgsz = int(imgsz)
         self.det_imgsz = int(imgsz)
         self.conf = float(conf)
         self.crop_size = int(crop_size)
         self.backend_pref = backend            # auto (OpenVINO first) | openvino | pytorch
+        # Execution provider (padeliq_hardware picks the fastest stable one): the OpenVINO device, or the torch
+        # device + FP16 flag. None keeps the historic behaviour (OpenVINO on CPU, PyTorch CPU fallback).
+        self.provider = provider if provider in self.PROVIDERS else None
+        self.ov_device = "GPU" if self.provider == "openvino-gpu" else "CPU"
+        self.torch_device = "cpu"
+        self.half = False
+        if self.provider in ("openvino-cpu", "openvino-gpu"):
+            self.backend_pref = "auto" if backend == "pytorch" else backend     # PyTorch stays the fallback
+        elif self.provider in ("cuda-fp16", "cuda-fp32", "pytorch-cpu"):
+            self.backend_pref = "pytorch"
+            if self.provider != "pytorch-cpu":
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        self.torch_device = 0
+                        self.half = self.provider == "cuda-fp16"
+                        torch.backends.cudnn.benchmark = True      # fixed input sizes: let cuDNN pick its kernels
+                except Exception:
+                    pass
         self.det_model = None
         self.pose_model = None
         self.det_backend = "none"
@@ -182,6 +223,51 @@ class PoseCourtDetector:
         if os.path.isabs(p) or os.path.isfile(p):
             return p
         return os.path.join(self.app_dir, p)
+
+    @property
+    def _torch_kw(self):
+        """device / FP16 arguments of every Ultralytics predict call (no-op on the CPU)."""
+        return {"device": self.torch_device, "half": bool(self.half)} if self.torch_device != "cpu" else {}
+
+    @property
+    def active_provider(self):
+        """What actually loaded: 'openvino-gpu', 'openvino-cpu', 'cuda-fp16', 'cuda-fp32', 'pytorch-cpu' or 'none'."""
+        if isinstance(self.det_model, OVYolo):
+            return f"openvino-{self.det_model.device.lower()}"
+        if self.det_model is None and isinstance(self.pose_model, OVYolo):
+            return f"openvino-{self.pose_model.device.lower()}"
+        if self.det_model is None and self.pose_model is None:
+            return "none"
+        if self.torch_device != "cpu":
+            return "cuda-fp16" if self.half else "cuda-fp32"
+        return "pytorch-cpu"
+
+    def warmup(self, n=2, frame_shape=(720, 1280)):
+        """Pre-warm detection + pose with `n` dummy frames (kernel selection, lazy allocations, GPU upload) so
+        the first live rally never pays the cold-start latency. Returns the per-pass milliseconds."""
+        times = []
+        if not self.ready:
+            return times
+        h, w = int(frame_shape[0]), int(frame_shape[1])
+        rng = np.random.default_rng(7)
+        dummy = rng.integers(0, 255, (h, w, 3), dtype=np.uint8)
+        crop = rng.integers(0, 255, (self.crop_size, self.crop_size, 3), dtype=np.uint8)
+        saved = (self.roi, self._pose_cache, self.last_keypoints, self.last_balls, dict(self.stats))
+        self.roi = None
+        try:
+            for _ in range(max(1, int(n))):
+                t0 = time.perf_counter()
+                self.detect(dummy)
+                if self.pose_model is not None and self.det_model is not None:
+                    with self.lock:
+                        self._pose_crops([crop])
+                times.append((time.perf_counter() - t0) * 1000.0)
+        except Exception:
+            pass
+        finally:
+            self.roi, self._pose_cache, self.last_keypoints, self.last_balls = saved[:4]
+            self.stats = saved[4]
+        return times
 
     def _load_models(self, model_path):
         try:
@@ -208,7 +294,7 @@ class PoseCourtDetector:
                 continue
             if name == "openvino":
                 try:
-                    m = OVYolo(path, "detect")
+                    m = self._open_ov(path, "detect")
                     m.detect(np.zeros((m.in_h, m.in_w, 3), np.uint8), [0], 0.5)
                     self.det_model, self.det_backend, self.det_imgsz = m, "openvino", (m.in_h, m.in_w)
                     break
@@ -217,12 +303,24 @@ class PoseCourtDetector:
             try:
                 m = YOLO(path, task="detect")
                 isz = self.imgsz
+                kw = {}
                 if name == "openvino":
                     isz = self._openvino_imgsz(path) or isz
-                m.predict(np.zeros((isz, isz, 3), np.uint8), imgsz=isz, verbose=False)
+                else:
+                    kw = self._torch_kw
+                m.predict(np.zeros((isz, isz, 3), np.uint8), imgsz=isz, verbose=False, **kw)
                 self.det_model, self.det_backend, self.det_imgsz = m, name, int(isz)
                 break
             except Exception:
+                if name == "pytorch" and self.torch_device != "cpu":
+                    self.torch_device, self.half = "cpu", False     # CUDA load failed -> optimised CPU
+                    try:
+                        m = YOLO(path, task="detect")
+                        m.predict(np.zeros((self.imgsz, self.imgsz, 3), np.uint8), imgsz=self.imgsz, verbose=False)
+                        self.det_model, self.det_backend, self.det_imgsz = m, name, int(self.imgsz)
+                        break
+                    except Exception:
+                        pass
                 continue
 
         # 2) Pose keypoint model: OpenVINO (`~6ms` per 192px crop on CPU!) first, PyTorch fallback
@@ -236,7 +334,7 @@ class PoseCourtDetector:
         for name, path in pose_cands:
             if name == "openvino-pose":
                 try:
-                    pm = OVYolo(path, "pose")
+                    pm = self._open_ov(path, "pose")
                     pm.pose(np.zeros((pm.in_h, pm.in_w, 3), np.uint8), 0.5)
                     self.pose_model, self.pose_backend = pm, name
                     self.crop_size = pm.in_w
@@ -245,18 +343,32 @@ class PoseCourtDetector:
                     pass
             try:
                 pm = YOLO(path, task="pose")
-                pm.predict([np.zeros((self.crop_size, self.crop_size, 3), np.uint8)], imgsz=self.crop_size, verbose=False)
+                pm.predict([np.zeros((self.crop_size, self.crop_size, 3), np.uint8)], imgsz=self.crop_size,
+                           verbose=False, **(self._torch_kw if name == "pytorch-pose" else {}))
                 self.pose_model = pm
                 self.pose_backend = name
                 break
             except Exception:
                 continue
 
+    def _open_ov(self, path, task):
+        """OpenVINO runner on the selected device; an unavailable / failing GPU falls back to the CPU plugin."""
+        if self.ov_device != "CPU":
+            try:
+                m = OVYolo(path, task, device=self.ov_device)
+                probe = np.zeros((m.in_h, m.in_w, 3), np.uint8)
+                m.pose(probe, 0.5) if task == "pose" else m.detect(probe, [0], 0.5)
+                return m
+            except Exception:
+                self.ov_device = "CPU"
+        return OVYolo(path, task, device="CPU")
+
     @staticmethod
     def _openvino_imgsz(path):
         """Static input size of an Ultralytics OpenVINO export (metadata.yaml 'imgsz: [h, w]')."""
         try:
-            txt = open(os.path.join(path, "metadata.yaml"), encoding="utf-8").read()
+            with open(os.path.join(path, "metadata.yaml"), encoding="utf-8") as f:
+                txt = f.read()
             import re
             m = re.search(r"imgsz:\s*\n\s*-\s*(\d+)", txt) or re.search(r"imgsz:\s*\[(\d+)", txt)
             return int(m.group(1)) if m else None
@@ -340,10 +452,11 @@ class PoseCourtDetector:
                 xyxy = None
                 try:
                     if isinstance(self.det_model, OVYolo):
-                        xyxy, cls, cf = self.det_model.detect(src, [0, 32], min(thr, 0.15))
+                        xyxy, cls, cf = self.det_model.detect(src, [0, 32], min(thr, self.DET_FLOOR))
                     else:
                         res = self.det_model.predict(
-                            src, classes=[0, 32], conf=min(thr, 0.15), imgsz=self.det_imgsz, verbose=False
+                            src, classes=[0, 32], conf=min(thr, self.DET_FLOOR), imgsz=self.det_imgsz, verbose=False,
+                            **(self._torch_kw if self.det_backend == "pytorch" else {})
                         )
                         if res and res[0].boxes is not None:
                             b = res[0].boxes
@@ -374,7 +487,8 @@ class PoseCourtDetector:
                     self.last_keypoints = kps_out
                     return boxes, kps_out, confs
                 try:
-                    res = self.pose_model.predict(frame, conf=thr, imgsz=self.imgsz, verbose=False)
+                    res = self.pose_model.predict(frame, conf=thr, imgsz=self.imgsz, verbose=False,
+                                                  **(self._torch_kw if self.pose_backend == "pytorch-pose" else {}))
                 except Exception:
                     res = None
                 if not res or res[0].boxes is None or len(res[0].boxes) == 0:
@@ -400,7 +514,7 @@ class PoseCourtDetector:
             if self.pose_model is not None and len(boxes) > 0:
                 # Prioritize lower/mid-frame non-tiny boxes up to `max_pose_crops`
                 cand_order = sorted(
-                    [i for i in range(len(boxes)) if (boxes[i, 3] - boxes[i, 1]) >= 0.075 * h and boxes[i, 3] >= 0.25 * h],
+                    [i for i in range(len(boxes)) if (boxes[i, 3] - boxes[i, 1]) >= 0.055 * h and boxes[i, 3] >= 0.25 * h],
                     key=lambda i: -(boxes[i, 3] - boxes[i, 1]) * (0.4 + 0.6 * (boxes[i, 3] / h)),
                 )[:max_pose_crops]
                 # Adaptive pose stride: reuse the previous skeleton (shifted / scaled with the box) for players
@@ -463,7 +577,8 @@ class PoseCourtDetector:
                 b, kp, _ = self.pose_model.pose(cr, 0.20)
                 out.append((b, kp[:, :, :2], kp[:, :, 2]))
             return out
-        for pr in self.pose_model.predict(crops, imgsz=self.crop_size, conf=0.20, verbose=False):
+        for pr in self.pose_model.predict(crops, imgsz=self.crop_size, conf=0.20, verbose=False,
+                                          **(self._torch_kw if self.pose_backend == "pytorch-pose" else {})):
             if pr.keypoints is None or pr.boxes is None or len(pr.boxes) == 0:
                 out.append((np.zeros((0, 4)), None, None))
                 continue
@@ -531,6 +646,314 @@ def pose_ground_point(box, kps, frame_shape=None, leg_ratio=DEFAULT_LEG_TORSO_RA
                 return (hx, fy), "hip_projection", 6.0 + 0.04 * bh, []
 
     return (0.5 * (x1 + x2), y2), "bbox", 10.0, []
+
+
+# =====================================================================
+# 1b. Court camera model + perspective stature projection (net-tape / railing clipped players)
+# =====================================================================
+class CourtCamera:
+    """Pinhole camera recovered from the court-floor homography (square pixels, principal point at the image
+    centre). The floor itself always goes through the exact homography; the camera model only adds the image
+    displacement of a point `z` metres ABOVE the floor:
+
+        image(X, Y, z)  ~  H_c2i @ [X, Y, 1]  +  z * up_vec
+
+    It is used to find the white net tape (0.9 m above the net's floor line) in the image."""
+
+    def __init__(self, H_c2i, up_vec, focal_px, height_m, frame_shape):
+        self.H_c2i = np.asarray(H_c2i, np.float64)
+        self.up_vec = np.asarray(up_vec, np.float64)
+        self.focal_px = float(focal_px)
+        self.height_m = float(height_m)
+        self.frame_shape = tuple(int(v) for v in frame_shape[:2])
+        self._tape = None                   # net tape line in the image (modelled, then snapped onto the stripe)
+        self.tape_located = False           # one locate attempt was made for this calibration
+        self.tape_found = False             # ... and it found the real white stripe
+        self.tape_offset_px = 0.0
+        self.tape_thickness_px = max(6.0, 0.012 * self.frame_shape[0])     # stripe thickness (measured when found)
+        self._min_far_h = None
+
+    @classmethod
+    def from_homography(cls, H_i2c, frame_shape):
+        """None when the homography does not decompose into a plausible camera (then callers keep the
+        box / pose foot point)."""
+        H_c2i = invert_homography_c2i(H_i2c)
+        if H_c2i is None or not np.all(np.isfinite(H_c2i)):
+            return None
+        h, w = int(frame_shape[0]), int(frame_shape[1])
+        T = np.array([[1.0, 0.0, -0.5 * w], [0.0, 1.0, -0.5 * h], [0.0, 0.0, 1.0]])
+        A = T @ H_c2i
+        a, b, c = A[:, 0], A[:, 1], A[:, 2]
+        # Two constraints on the focal length: K^-1 a and K^-1 b are orthogonal and of equal length.
+        cands = []
+        d1 = a[2] * b[2]
+        if abs(d1) > 1e-12:
+            cands.append((-(a[0] * b[0] + a[1] * b[1]) / d1, abs(d1)))
+        d2 = a[2] ** 2 - b[2] ** 2
+        if abs(d2) > 1e-12:
+            cands.append(((b[0] ** 2 + b[1] ** 2 - a[0] ** 2 - a[1] ** 2) / d2, abs(d2)))
+        good = [(math.sqrt(f2), wt) for f2, wt in cands if np.isfinite(f2) and (0.25 * w) ** 2 < f2 < (8.0 * w) ** 2]
+        if not good:
+            f = 1.0 * w                                   # degenerate view: a typical lens keeps the model usable
+        elif len(good) == 2 and max(good[0][0], good[1][0]) < 1.35 * min(good[0][0], good[1][0]):
+            f = math.sqrt(good[0][0] * good[1][0])
+        else:
+            f = max(good, key=lambda g: g[1])[0]          # the better-conditioned constraint
+        ka = np.array([a[0] / f, a[1] / f, a[2]])
+        kb = np.array([b[0] / f, b[1] / f, b[2]])
+        na, nb = float(np.linalg.norm(ka)), float(np.linalg.norm(kb))
+        if na < 1e-12 or nb < 1e-12:
+            return None
+        lam = 1.0 / math.sqrt(na * nb)
+        r1, r2 = ka / na, kb / nb
+        r3 = np.cross(r1, r2)
+        if float(np.linalg.norm(r3)) < 0.5:               # r1 and r2 far from orthogonal: not a real camera
+            return None
+        U, _, Vt = np.linalg.svd(np.stack([r1, r2, r3], axis=1))
+        R = U @ Vt
+        if np.linalg.det(R) < 0:
+            R = U @ np.diag([1.0, 1.0, -1.0]) @ Vt
+        t = lam * np.array([c[0] / f, c[1] / f, c[2]])
+        centre = -R.T @ t
+        height = float(centre[2])
+        if not np.isfinite(height) or not (0.4 < abs(height) < 60.0):
+            return None
+        up = 1.0 if height > 0 else -1.0                  # the camera is above the floor: that side is "up"
+        K = np.array([[f, 0.0, 0.5 * w], [0.0, f, 0.5 * h], [0.0, 0.0, 1.0]])
+        up_vec = (K @ R[:, 2]) * (up / lam)
+        if not np.all(np.isfinite(up_vec)):
+            return None
+        return cls(H_c2i, up_vec, f, abs(height), (h, w))
+
+    def project(self, x_m, y_m, z_m=0.0):
+        """Image pixel of the point `z_m` above court position (x_m, y_m), or None behind the camera."""
+        p = self.H_c2i @ np.array([float(x_m), float(y_m), 1.0]) + float(z_m) * self.up_vec
+        if p[2] <= 1e-9:
+            return None
+        return float(p[0] / p[2]), float(p[1] / p[2])
+
+    def tape_line(self):
+        """((x0, y0), (x1, y1)): the net tape across the court, refined on the image when `locate_net_tape` ran."""
+        if self._tape is None:
+            a = self.project(0.0, NET_Y_M, NET_HEIGHT_M)
+            b = self.project(COURT_WIDTH_M, NET_Y_M, NET_HEIGHT_M)
+            if a is None or b is None:
+                return None
+            self._tape = (a, b)
+        return self._tape
+
+    def net_tape_y(self, x_px):
+        """Image row of the white net tape (top of the net) at image column `x_px`."""
+        line = self.tape_line()
+        if line is None:
+            return None
+        a, b = line
+        if abs(b[0] - a[0]) < 1e-6:
+            return 0.5 * (a[1] + b[1])
+        return a[1] + (float(x_px) - a[0]) * (b[1] - a[1]) / (b[0] - a[0])
+
+    def net_floor_y(self, x_px):
+        """Image row of the net's floor line (court y = 10 m) at image column `x_px`."""
+        a, b = self.project(0.0, NET_Y_M), self.project(COURT_WIDTH_M, NET_Y_M)
+        if a is None or b is None:
+            return None
+        if abs(b[0] - a[0]) < 1e-6:
+            return 0.5 * (a[1] + b[1])
+        return a[1] + (float(x_px) - a[0]) * (b[1] - a[1]) / (b[0] - a[0])
+
+    def locate_net_tape(self, frame, search_frac=0.045, samples=96):
+        """Snap the modelled tape line onto the real white tape in `frame` (the camera model is only as good as
+        the 4-corner homography; the tape itself is a long bright stripe that is easy to find next to the
+        prediction). Runs once per calibration. Returns True when the tape was found."""
+        self.tape_located = True                          # one attempt per calibration, found or not
+        self._tape = None
+        line = self.tape_line()
+        if line is None or frame is None or frame.ndim != 3:
+            return False
+        h, w = frame.shape[:2]
+        (x0, y0), (x1, y1) = line
+        lo_x, hi_x = max(2.0, min(x0, x1)), min(w - 3.0, max(x0, x1))
+        if hi_x - lo_x < 0.15 * w:
+            return False
+        xs = np.linspace(lo_x + 0.04 * (hi_x - lo_x), hi_x - 0.04 * (hi_x - lo_x), samples)
+        ys = y0 + (xs - x0) * (y1 - y0) / (x1 - x0)
+        reach = max(8, int(round(search_frac * h)))
+        xi = np.clip(np.round(xs).astype(int), 0, w - 1)
+        best, scores = None, []
+        for dy in range(-reach, reach + 1):
+            yi = np.round(ys + dy).astype(int)
+            ok = (yi >= 1) & (yi < h - 1)
+            if ok.sum() < samples // 2:
+                scores.append(0.0)
+                continue
+            px = frame[yi[ok], xi[ok]].astype(np.int16)
+            bright = px.min(axis=1) > 150                 # white: every channel bright ...
+            neutral = (px.max(axis=1) - px.min(axis=1)) < 70      # ... and none dominant
+            scores.append(float(np.mean(bright & neutral)))
+        scores = np.asarray(scores)
+        # between two similar stripes (tape vs a floor line seen through the mesh) the one nearer the model wins
+        k = int(np.argmax(scores - 0.004 * np.abs(np.arange(len(scores)) - reach)))
+        if scores[k] < 0.45 or scores[k] < float(np.median(scores)) + 0.25:
+            return False                                  # no clear stripe: keep the modelled row
+        run = np.flatnonzero(scores >= 0.8 * scores[k])   # centre of the stripe (the tape is several rows thick)
+        run = run[np.abs(run - k) <= 8]
+        dy = float(np.mean(run)) - reach
+        self._tape = ((x0, y0 + dy), (x1, y1 + dy))
+        self.tape_offset_px = dy
+        self.tape_thickness_px = float(np.clip(len(run), 4.0, 0.03 * h))
+        self.tape_found = True
+        return True
+
+    def tape_bottom_y(self, x_px):
+        """Image row where the white tape ends and the mesh / turf below it begins, at column `x_px`. When the
+        stripe was not found in the image the modelled row gets a safety margin."""
+        y = self.net_tape_y(x_px)
+        if y is None:
+            return None
+        return y + 0.5 * self.tape_thickness_px + (0.0 if self.tape_found else 0.02 * self.frame_shape[0])
+
+    def min_far_height_px(self):
+        """Smallest pixel height a standing far-court player can have: someone at the back glass."""
+        if self._min_far_h is None:
+            a = self.project(0.5 * COURT_WIDTH_M, 0.0, 0.0)
+            b = self.project(0.5 * COURT_WIDTH_M, 0.0, FAR_PLAYER_STATURE_M)
+            self._min_far_h = abs(a[1] - b[1]) if a is not None and b is not None else 0.11 * self.frame_shape[0]
+        return self._min_far_h
+
+
+_CAMERA_CACHE = {"key": None, "cam": None}
+
+
+def court_camera(H_i2c, frame_shape):
+    """CourtCamera for this homography, cached (the homography only changes on a re-calibration)."""
+    if H_i2c is None or frame_shape is None:
+        return None
+    key = (np.asarray(H_i2c, np.float64).tobytes(), int(frame_shape[0]), int(frame_shape[1]))
+    if _CAMERA_CACHE["key"] != key:
+        try:
+            cam = CourtCamera.from_homography(H_i2c, frame_shape)
+        except Exception:
+            cam = None
+        _CAMERA_CACHE["key"], _CAMERA_CACHE["cam"] = key, cam
+    return _CAMERA_CACHE["cam"]
+
+
+def stature_ground_point(box, kps):
+    """Perspective stature projection: the floor contact point of a player from the VISIBLE upper body only.
+
+    In a perspective image the points of a standing body lie on one line and keep their proportions, so the
+    shoulder row and the hip row fix the ankle row (ankle = hip + ANKLE_TORSO_RATIO * torso) at any distance and
+    for any camera height - no assumption about how tall the player is. When the hips are hidden as well, the
+    head-to-shoulder length stands in for the torso (less precise, larger sigma).
+
+    Returns `(foot_xy, torso_px, full_height_px, sigma_px)` or None when there is no usable upper body."""
+    if kps is None or len(kps) < 17:
+        return None
+    x1, y1, x2, y2 = [float(v) for v in box[:4]]
+    bh = max(1.0, y2 - y1)
+    k = np.asarray(kps, np.float32)
+
+    def pick(idx):
+        pts = [k[i] for i in idx if k[i, 2] > KCONF and k[i, 0] > 1 and k[i, 1] > 1]
+        return None if not pts else (float(np.mean([q[0] for q in pts])), float(np.mean([q[1] for q in pts])))
+    sh, hp = pick((5, 6)), pick((11, 12))
+    if sh is None:
+        return None
+    if hp is not None and hp[1] - sh[1] > max(5.0, 0.10 * bh):
+        torso = hp[1] - sh[1]
+        ankle_y = hp[1] + ANKLE_TORSO_RATIO * torso
+        fx, sigma = hp[0], 4.0 + 0.12 * torso
+    else:
+        wrists = [k[i] for i in (9, 10) if k[i, 2] > KCONF]
+        if any(q[1] < sh[1] for q in wrists):             # raised racket arm: the box top is not the head
+            return None
+        torso = (sh[1] - y1) / HEAD_TORSO_RATIO
+        if torso < 5.0:
+            return None
+        ankle_y = sh[1] + (1.0 + ANKLE_TORSO_RATIO) * torso
+        fx, sigma = sh[0], 6.0 + 0.25 * torso
+    full_h = ankle_y + SOLE_TORSO_RATIO * torso - y1
+    # A box cut at the net tape still shows at least ~40 % of the body: anything taller than that is a
+    # mis-read skeleton, not a hidden pair of legs.
+    if torso > 0.65 * bh or full_h > 2.4 * bh or full_h < 0.8 * bh:
+        return None
+    fy = ankle_y + FOOT_BELOW_ANKLE * full_h
+    return (float(fx), float(fy)), float(torso), float(full_h), float(sigma)
+
+
+def clipped_box_ground_point(box, tape_y, min_far_h_px, net_floor_y=None):
+    """Foot row of a far-court player whose box ends AT the net tape and who offers no skeleton to measure: the
+    visible head-to-tape part is taken as ~2/3 of the body,
+
+        foot_y = box_top + max(box_h * 1.45, smallest far-player height)
+
+    kept on the far side of the net's floor line. Returns (foot_xy, full_height_px) or None when the box is not
+    cut at the tape."""
+    if tape_y is None:
+        return None
+    x1, y1, x2, y2 = [float(v) for v in box[:4]]
+    bh = max(1.0, y2 - y1)
+    if abs(y2 - tape_y) > max(6.0, 0.08 * bh) or y1 > tape_y - 0.3 * bh:
+        return None     # the box ends clearly below the tape (feet visible) or clearly above it (somebody behind
+                        # the back glass, whose body stops short of the tape) - or it is not a far player at all
+    if bh < 0.45 * float(min_far_h_px or 0.0) or bh < 0.8 * (x2 - x1):
+        return None                                       # a sliver / a squat blob at the tape is not a torso
+    fy = y1 + max(CLIPPED_BOX_FULL_HEIGHT * bh, float(min_far_h_px or 0.0))
+    if net_floor_y is not None:
+        fy = min(fy, float(net_floor_y) - 2.0)            # a far player never stands in front of the net
+    if fy <= y2 + 2.0:
+        return None
+    return (0.5 * (x1 + x2), fy), fy - y1
+
+
+def clip_aware_ground_point(box, kps, frame_shape=None, tape_y=None, occluder_y=None, far_floor=None, bands=()):
+    """`pose_ground_point`, corrected for players whose legs are cut by an occluding edge: the white net tape
+    / wire mesh (far players P1 / P2), a foreground railing or the frame bottom.
+
+    The pose network likes to drop occluded ankles onto the strongest edge near them - the net tape - and the
+    detector box of a half-hidden player ends there too, so the foot point sticks to the tape (metres too deep
+    on the court). Whenever the ankle / box-bottom estimate lies ON such an edge, the foot comes from the
+    stature projection of the visible body instead (fused with the box bottom when the detector saw the shoes
+    through the mesh).
+
+    `far_floor` = (smallest far-player pixel height, net floor row) enables the box-proportion fallback for a
+    tape-cut box without a usable skeleton (`clipped_box_ground_point`).
+    `bands` = (top, bottom) row pairs of foreground fence beams: an ankle / box bottom anywhere inside one is
+    hidden behind it, exactly like one lying on the tape.
+
+    Returns `(foot_xy, method, sigma_px, full_height_px, clipped)`; method is 'ankle' | 'hip_projection' |
+    'stature' | 'stature_box' | 'bbox'."""
+    x1, y1, x2, y2 = [float(v) for v in box[:4]]
+    bh = max(1.0, y2 - y1)
+    foot, method, sig, ankles = pose_ground_point(box, kps, frame_shape)
+    st = stature_ground_point(box, kps)
+    if st is None:
+        if method == "bbox" and far_floor is not None:
+            alt = clipped_box_ground_point(box, tape_y, far_floor[0], far_floor[1])
+            if alt is not None:
+                return alt[0], "stature_box", 10.0 + 0.10 * bh, alt[1], True
+        return foot, method, sig, bh, False
+    (sx, sy), torso, full_h, st_sig = st
+    h_img = frame_shape[0] if frame_shape is not None else None
+    tol = max(5.0, 0.06 * full_h)                          # the tape is a stripe several pixels thick
+    edges = [e for e in (tape_y, occluder_y) if e is not None]
+
+    def on_edge(y):
+        return any(abs(y - e) <= tol for e in edges) or (h_img is not None and y >= h_img - 4) or             any(b0 - tol <= y <= b1 + tol for b0, b1 in bands)
+    est_y = max(a[1] for a in ankles) if ankles else foot[1]
+    suspect = on_edge(est_y) if method in ("ankle", "bbox") else False
+    if not suspect:
+        return foot, method, sig, max(bh, foot[1] - y1), False
+    # Evidence that the body continues below the edge: the stature projection, and the detector box when it
+    # reaches past the edge (the shoes were seen through the mesh).
+    ys = [sy] if sy - foot[1] >= 2.0 else []
+    box_foot = y2 - SOLE_TORSO_RATIO * torso + FOOT_BELOW_ANKLE * full_h
+    if not on_edge(y2) and box_foot - foot[1] >= 2.0 and (not ys or abs(box_foot - sy) <= 0.45 * torso):
+        ys.append(box_foot)
+    if not ys:
+        return foot, method, sig, max(bh, foot[1] - y1), False
+    fy = float(np.mean(ys))
+    return (sx, fy), "stature", st_sig / math.sqrt(len(ys)), max(bh, fy - y1), True
 
 
 # =====================================================================
@@ -2395,6 +2818,10 @@ class CourtGeometryAI:
     PLAYER_X_RANGE_M = (-1.2, COURT_WIDTH_M + 1.2)
     PLAYER_Y_RANGE_M = (-1.5, COURT_LENGTH_M + 1.5)
     PLAYER_ASPECT = (1.15, 4.2)            # box h / w without a skeleton (posts are thinner, benches squatter)
+    FAR_WALL_MARGIN_M = 0.15               # closest a player's feet can be to the back glass
+    TRACKED_IOU = 0.50                     # overlap with a tracked player's box that makes a detection "that player"
+    TRACKED_MIN_YM = -4.0                  # ... whose foot point may then jitter this far behind the far baseline
+    TRACKED_MIN_HEIGHT = 0.85              # ... if its visible height is at least this share of a back-glass player's
 
     @staticmethod
     def valid_human_skeleton(kp, box):
@@ -2428,7 +2855,14 @@ class CourtGeometryAI:
 
     @staticmethod
     def filter_main_court_players(boxes, kps_list, H_i2c, frame_shape, floor_mask=None, floor_top_y=None,
-                                  occluder_y=None, occluder_bottom_y=None):
+                                  occluder_y=None, occluder_bottom_y=None, tracked_boxes=None, fence_band=None):
+        """Main-court player candidates (see Stage D). `tracked_boxes`: image boxes of the players the tracker
+        is currently following; a detection that is one of them stays a candidate when its foot point jitters
+        behind the far baseline (occluded ankles on the net tape), so far players are tracked continuously.
+        `fence_band` = (top, bottom) rows of a foreground fence beam that crosses the court view with court on
+        both sides of it: a body that ends in the band has its feet hidden behind the beam, so the foot comes
+        from the stature projection (or, without a skeleton, from the box proportions) instead of the beam.
+        Every candidate carries `idx` (its row in `boxes`) and `skel` (True / None: plausible human skeleton)."""
         if H_i2c is None or boxes is None or len(boxes) == 0:
             return []
         h, w = frame_shape[:2]
@@ -2441,20 +2875,46 @@ class CourtGeometryAI:
             dil_floor = cv2.dilate(floor_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
 
         top_gate = (floor_top_y - int(0.025 * h)) if floor_top_y is not None else int(0.15 * h)
+        cam = court_camera(H_i2c, frame_shape)             # net tape row -> clip-aware foot points
+        H_c2i = cam.H_c2i if cam is not None else invert_homography_c2i(H_i2c)
 
         raw_cands = []
         for i, box in enumerate(boxes):
             x1, y1, x2, y2 = [float(v) for v in box[:4]]
-            bh, bw = y2 - y1, x2 - x1
-            if bh < 0.075 * h or bw < 8.0:
+            bw = x2 - x1
+            if bw < 8.0:
                 continue
-            if y2 < top_gate:
+            kp = kps_list[i] if (kps_list is not None and i < len(kps_list)) else None
+            # Ground contact point. A far player cut by the net tape / mesh (or anyone cut by a railing or
+            # the frame bottom) gets the foot from the stature projection of the visible body, and every
+            # size / shape gate below then judges the FULL body height instead of the clipped box.
+            tape_y = far_floor = None
+            if cam is not None:
+                cx_box = 0.5 * (x1 + x2)
+                tape_y = cam.net_tape_y(cx_box)
+                far_floor = (cam.min_far_height_px(), cam.net_floor_y(cx_box))
+            foot_xy, method, sig_px, bh, clipped = clip_aware_ground_point(
+                box, kp, frame_shape, tape_y, occluder_y, far_floor,
+                bands=() if fence_band is None else ((float(fence_band[0]), float(fence_band[1])),))
+            fx, fy = foot_xy
+            if fence_band is not None and not clipped and method == "bbox":
+                # No skeleton to measure and the box ends IN the beam: the visible head -> beam part is taken as
+                # ~2/3 of the body, and the feet cannot be lower than the beam's bottom edge (they would show).
+                fb0, fb1 = float(fence_band[0]), float(fence_band[1])
+                ftol = max(5.0, 0.012 * h)
+                if y1 < fb0 - ftol and fb0 - ftol <= y2 <= fb1 + ftol:
+                    est = float(np.clip(y1 + CLIPPED_BOX_FULL_HEIGHT * (y2 - y1), fy, max(fy, fb1)))
+                    if est > fy + 2.0:
+                        fx, fy, method, clipped = 0.5 * (x1 + x2), est, "fence_cut", True
+                        sig_px, bh = 10.0 + 0.10 * (y2 - y1), max(bh, est - y1)
+            if bh < 0.075 * h:
+                continue
+            if max(y2, fy) < top_gate:
                 continue
 
-            kp = kps_list[i] if (kps_list is not None and i < len(kps_list)) else None
             # Real human structure: a skeleton must look human; without one the box shape must
             aspect = bh / max(1.0, bw)
-            skel = CourtGeometryAI.valid_human_skeleton(kp, box)
+            skel = CourtGeometryAI.valid_human_skeleton(kp, (x1, y1, x2, y1 + bh))
             if skel is False or aspect > a_hi:
                 continue
             if skel is None and aspect < a_lo:
@@ -2466,24 +2926,47 @@ class CourtGeometryAI:
                 if y2 > rail_bot + 0.015 * h:
                     continue
 
-            foot_xy, method, sig_px, _ = pose_ground_point(box, kp, frame_shape)
-            fx, fy = foot_xy
-            feet_hidden = occluder_y is not None and fy >= occluder_y - 0.01 * h
+            feet_hidden = clipped or (occluder_y is not None and fy >= occluder_y - 0.01 * h)
 
             pos_m = project_pts(H_i2c, [[fx, fy]])[0]
             if not np.all(np.isfinite(pos_m)):
                 continue
             xm, ym = float(pos_m[0]), float(pos_m[1])
+            tracked = bool(tracked_boxes) and any(
+                PoseCourtDetector._box_iou((x1, y1, x2, y2), tb) >= CourtGeometryAI.TRACKED_IOU for tb in tracked_boxes)
 
             # Court envelope (`10m x 20m` + glass rebound margins). Sideways a player may run out through the side
             # openings (x -1.2 .. 11.2 m, foot on the turf); behind the BACK glass there is no playing area, so
             # lengthwise only the pose-ground tolerance applies (-0.95 m for an upright player at the glass).
-            if not (x_lo <= xm <= x_hi and y_lo <= ym <= y_hi):
+            tracked = tracked and -0.60 <= xm <= COURT_WIDTH_M + 0.60
+            if tracked and ym < y_lo and H_c2i is not None:
+                # The relaxed envelope only bridges a foot point that jitters on a REAL court player. Somebody
+                # standing behind the back glass (adjacent court, spectator) is recognisable in the image: the
+                # visible body ends above both the far baseline and the net tape, and it is smaller than anyone
+                # on this court can be. Such a detection never inherits a tracked player's slot.
+                base = project_pts(H_c2i, [[xm, 0.0]])[0]
+                top_row = float(base[1]) if np.all(np.isfinite(base)) else None
+                if tape_y is not None:
+                    top_row = tape_y if top_row is None else min(top_row, tape_y)
+                vis_h = y2 - y1
+                if top_row is None or y2 < top_row - max(5.0, 0.06 * vis_h) or                         (cam is not None and vis_h < CourtGeometryAI.TRACKED_MIN_HEIGHT * cam.min_far_height_px()):
+                    tracked = False
+            if not (x_lo <= xm <= x_hi and (CourtGeometryAI.TRACKED_MIN_YM if tracked else y_lo) <= ym <= y_hi):
                 continue
             min_ym = -0.95 if (0.35 <= xm <= COURT_WIDTH_M - 0.35 and aspect >= 1.55 and bh >= 0.105 * h) else -0.58
+            if tracked:
+                min_ym = CourtGeometryAI.TRACKED_MIN_YM
             if not (min_ym <= ym <= COURT_LENGTH_M + 1.15):
                 continue
             inner = -0.60 <= xm <= COURT_WIDTH_M + 0.60
+            # Nobody stands behind the back glass: a foot point accepted with the pose tolerance but projecting
+            # behind the far baseline (ankles drawn onto the net tape a few pixels too high) is put back on
+            # the court, so the ground ring sits on the floor in front of the glass, not on the tape.
+            if ym < CourtGeometryAI.FAR_WALL_MARGIN_M and inner and H_c2i is not None:
+                wall = project_pts(H_c2i, [[xm, CourtGeometryAI.FAR_WALL_MARGIN_M]])[0]
+                if np.all(np.isfinite(wall)) and wall[1] > fy:
+                    fx, fy, ym = float(wall[0]), float(wall[1]), CourtGeometryAI.FAR_WALL_MARGIN_M
+                    pos_m = np.array([xm, ym], dtype=np.float32)
 
             # Primary floor mask containment check when foot is inside the image frame (and not behind a railing)
             on_floor = None
@@ -2497,7 +2980,7 @@ class CourtGeometryAI:
                 continue
 
             # Reject seated spectators behind back glass (squat aspect or tiny height near `ym ~ 0`)
-            if ym < 1.35 and (bh / max(1.0, bw) < 1.32 or bh < 0.092 * h):
+            if ym < 1.35 and (aspect < 1.32 or bh < 0.092 * h) and not tracked:
                 continue
 
             p_dx = project_pts(H_i2c, [[fx + sig_px, fy]])[0]
@@ -2507,6 +2990,8 @@ class CourtGeometryAI:
 
             far_side = bool(ym < NET_Y_M)
             raw_cands.append({
+                "idx": i,
+                "skel": skel,
                 "box": (x1, y1, x2, y2),
                 "kps": kp,
                 "foot_px": (fx, fy),
@@ -2515,6 +3000,8 @@ class CourtGeometryAI:
                 "far_side": far_side,
                 "method": method,
                 "bh": bh,
+                "clipped": bool(clipped),
+                "full_box": (x1, y1, x2, max(y2, y1 + bh)),      # head -> feet, including the hidden legs
             })
 
         if len(raw_cands) > 1:

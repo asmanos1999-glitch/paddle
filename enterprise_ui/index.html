@@ -10,7 +10,7 @@
   --line:rgba(255,255,255,.08); --line-hi:rgba(255,255,255,.16);
   --ink:#e8edf4; --mute:#8a96a8; --dim:#5d6878;
   --ok:#2fd27a; --warn:#ffb020; --bad:#ff4d5e; --accent:#3ee0c4; --accent2:#5b8cff;
-  --p1:#ff6e00; --p2:#32dc32; --p3:#dcdc00; --p4:#ff69b4;
+  --p1:#ff9f1c; --p2:#ff9f1c; --p3:#00d4ff; --p4:#00d4ff;
   --r:14px; --gap:14px;
   --mono:ui-monospace,"Cascadia Mono","Consolas",monospace;
   --sans:"Segoe UI Variable","Segoe UI",system-ui,-apple-system,Roboto,Helvetica,Arial,sans-serif;
@@ -97,12 +97,24 @@ button,input,select{font:inherit;color:inherit}
   border:1px solid var(--line-hi);font-variant-numeric:tabular-nums;margin-right:4px;transition:box-shadow .3s}
 .scorebar .tm{font-size:12px;font-weight:700;letter-spacing:.04em}
 .scorebar .tm small{font-weight:600;opacity:.75;margin-left:4px}
-.scorebar .tm.a{color:#ffc83c}.scorebar .tm.b{color:#50aaff}
+.scorebar .tm.a{color:#ff9f1c}.scorebar .tm.b{color:#00d4ff}
 .scorebar b{font-size:22px;line-height:1;min-width:30px;text-align:center}
 .scorebar .colon{opacity:.6;font-weight:700}
 .scorebar .meta{font-size:11px;color:var(--mute);margin-left:4px}
 .scorebar .own{width:7px;height:7px;border-radius:50%;background:transparent;display:inline-block}
 .scorebar.flash{box-shadow:0 0 0 2px #ffc83c,0 0 22px rgba(255,200,60,.55)}
+.toolbar.analyst{padding-top:0;align-items:center;flex-wrap:nowrap}
+.ai-badge{flex:none;display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:11px;
+  font-weight:700;letter-spacing:.06em;white-space:nowrap;border:1px solid rgba(255,200,60,.55);color:#ffc83c;background:rgba(255,200,60,.08)}
+.ai-badge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.ai-badge.openai{border-color:rgba(80,220,150,.6);color:#50dc96;background:rgba(80,220,150,.08)}
+.ai-badge.off{border-color:rgba(255,255,255,.2);color:var(--mute);background:transparent}
+.ai-chip{flex:none;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:.04em;white-space:nowrap;
+  border:1px solid rgba(255,255,255,.18);color:var(--mute)}
+.ai-chip.ok{border-color:rgba(80,220,150,.5);color:#50dc96}.ai-chip.bad{border-color:rgba(255,120,90,.6);color:#ff8a6a}
+.ai-chip[hidden]{display:none}
+.ai-insight{flex:1;min-width:0;font-size:13px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ai-insight.fresh{color:inherit;font-weight:600}
 .toolbar .stage-l{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--mute);margin-right:2px}
 .btn[aria-pressed="true"]{border-color:var(--accent,#2bd49a);color:var(--accent,#2bd49a)}
 select{background:var(--bg2);border:1px solid var(--line-hi);border-radius:8px;padding:6px 8px;font-size:12.5px}
@@ -263,6 +275,13 @@ select{background:var(--bg2);border:1px solid var(--line-hi);border-radius:8px;p
       <button class="btn" id="btn-sauto" aria-pressed="true" title="Automatic point detection from the ball tracker (rally ends: no return within 2.2 s)">Auto points</button>
       <button class="btn danger" id="btn-sreset" title="Reset the score to 0 : 0, games 0-0 [0]">Reset score [0]</button>
     </div>
+    <div class="toolbar analyst" role="group" aria-label="AI broadcast analyst">
+      <span class="stage-l">Analyst</span>
+      <span class="ai-badge" id="ai-badge" title="Optional background analyst. GEMINI + OPENAI = Gemini audited the rally snapshot (shot type, P1/P2 vs P3/P4 kit check) and OpenAI wrote the ticker line; one cloud covers for the other; LOCAL = built-in rule engine (offline, rate-limited or no API key). The video pipeline never waits for it.">AI ANALYST: LOCAL</span>
+      <span class="ai-chip" id="ai-shot" hidden title="Shot that decided the last point (vision model's reading of one snapshot, or the tracker's rule when no cloud answered)"></span>
+      <span class="ai-chip" id="ai-kit" hidden title="Kit audit: orange P1 / P2 on the far side, cyan P3 / P4 on the near side, no tag on a spectator or duplicate"></span>
+      <span class="ai-insight" id="ai-insight" aria-live="polite">Insight appears after the next point.</span>
+    </div>
   </section>
 
   <!-- Minimap -->
@@ -344,7 +363,7 @@ select{background:var(--bg2);border:1px solid var(--line-hi);border-radius:8px;p
 <script>
 "use strict";
 const $ = s => document.querySelector(s);
-const COLORS = {P1:"#ff6e00",P2:"#32dc32",P3:"#dcdc00",P4:"#ff69b4"};
+const COLORS = {P1:"#ff9f1c",P2:"#ff9f1c",P3:"#00d4ff",P4:"#00d4ff"};   // Team A (far pair) orange, Team B (near pair) cyan
 const COURT = {W:10, L:20, NET:10, SVC:6.95};
 let mapMode = "radar", lastTel = null, lastHeat = null;
 
@@ -529,6 +548,21 @@ function onTelemetry(tel){
   lastTel = tel; if(tel.heatmap) lastHeat = tel.heatmap;
   renderPlayers(tel.players); renderFeed(tel.coach_feed); renderStatus(tel.status); drawMap(tel);
   renderReview(tel.calibration_review); if(tel.score) renderScore(tel.score);
+  if(tel.analyst) renderAnalyst(tel.analyst);
+}
+/* ---------- AI analyst (OpenAI gpt-4o-mini or local rules; never blocks the video) ---------- */
+function renderAnalyst(an){
+  const b = $("#ai-badge"), t = $("#ai-insight");
+  if(!an.enabled){ b.textContent = "AI ANALYST: OFF"; b.className = "ai-badge off"; t.textContent = "Disabled (--no-analyst)."; t.className = "ai-insight"; return; }
+  b.textContent = an.badge || ("AI ANALYST: " + an.mode);
+  b.className = "ai-badge" + (an.mode && an.mode !== "LOCAL" ? " openai" : "");
+  if(an.insight){ t.textContent = an.insight.text; t.className = "ai-insight" + (an.insight.showing ? " fresh" : ""); }
+  const sh = $("#ai-shot"), kit = $("#ai-kit"), ka = an.kit_audit;
+  sh.hidden = !an.shot_type;
+  if(an.shot_type) sh.textContent = an.shot_type.toUpperCase() + (an.insight && an.insight.shot_source ? " \u00B7 " + an.insight.shot_source : "");
+  kit.hidden = !ka;
+  if(ka){ kit.textContent = (ka.ok ? "KIT OK" : "KIT CHECK") + " \u00B7 " + ka.source;
+          kit.className = "ai-chip " + (ka.ok ? "ok" : "bad"); kit.title = ka.note || kit.title; }
 }
 /* ---------- live padel score ---------- */
 let lastPointT = null;
@@ -536,8 +570,8 @@ function renderScore(sc){
   $("#sc-pa").textContent = sc.points.A; $("#sc-pb").textContent = sc.points.B;
   $("#sc-meta").textContent = `Games ${sc.games.A}-${sc.games.B} \u00B7 Points ${sc.total.A}-${sc.total.B} \u00B7 Rally ${sc.rally_shots} shots`;
   const own = sc.rally_active ? sc.owner : null;
-  $("#sc-own-a").style.background = own === "A" ? "#ffc83c" : "transparent";
-  $("#sc-own-b").style.background = own === "B" ? "#50aaff" : "transparent";
+  $("#sc-own-a").style.background = own === "A" ? "#ff9f1c" : "transparent";
+  $("#sc-own-b").style.background = own === "B" ? "#00d4ff" : "transparent";
   $("#scorebar").classList.toggle("flash", !!sc.flash);
   $("#btn-sauto").setAttribute("aria-pressed", String(!!sc.auto));
   $("#btn-sundo").disabled = !sc.can_undo;

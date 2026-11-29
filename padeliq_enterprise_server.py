@@ -21,6 +21,8 @@ HTTP API
     GET  /                       dashboard
     GET  /video.mjpg             annotated MJPEG stream
     GET  /api/status             health
+    GET  /api/state              compact live state: score, rally, ball, AI analyst (badge, shot_type,
+                                 kit_audit_ok, latest insight, Gemini / OpenAI provider health)
     GET  /api/telemetry          players / heatmap / coach feed / system
     WS   /ws/telemetry           same payload pushed at 10 Hz
     GET  /api/snapshot[?clean=1] latest annotated (or clean) JPEG
@@ -55,6 +57,7 @@ import numpy as np
 import cv2
 
 import padeliq_live_stream as E
+import padeliq_ai_analyst as AN
 import court_geometry_ai as CG
 import padeliq_mobile_bridge as MB
 import padeliq_orientation as ORI
@@ -71,7 +74,7 @@ import uvicorn
 
 APP_DIR = E.APP_DIR
 UI_DIR = os.path.join(APP_DIR, "enterprise_ui")
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 IDLE_RENDER_FPS = 10.0      # refresh rate for banners when no camera frames arrive
 SWITCH_FIRST_FRAME_TIMEOUT_S = 20.0   # source swap: keep the current feed until the new one delivers (or give up)
 log = E.log
@@ -87,9 +90,9 @@ def _safe(fn, default=None):
 class RateMeter:
     """Events per second over a sliding window."""
 
-    def __init__(self, window=2.0):
+    def __init__(self, window=2.0, max_events=1024):
         self.window = window
-        self.ts = deque()
+        self.ts = deque(maxlen=max_events)      # hard cap: bounded even if the clock ever jumps backwards
         self.lock = threading.Lock()
 
     def tick(self, t=None):
@@ -123,7 +126,9 @@ class PadelIQEngine:
         self.session_started_at = time.time()
 
         self.detector = E.PersonDetector(args.model, imgsz=args.imgsz, conf=args.conf, backend=args.ai_backend,
-                                         pose_stride=args.pose_stride, use_roi=not args.no_roi)
+                                         pose_stride=args.pose_stride, use_roi=not args.no_roi,
+                                         provider=getattr(args, "ai_provider", "auto"),
+                                         rebenchmark=getattr(args, "rebenchmark", False))
         self.exposure_pref = args.exposure          # applied to every webcam this engine opens
         self.calib_locked = False
         self._stash = {}                            # per-source confirmed calibration (failover swaps)
@@ -186,6 +191,16 @@ class PadelIQEngine:
         self.ball = E.PadelBallTracker()
         self.score = SC.PadelScoreEngine()
         self.score.listeners.append(self._on_point)
+        # Optional background commentator (OpenAI gpt-4o-mini / local rules) fed through a 2-slot queue: the
+        # capture, inference and render threads never wait for it.
+        self.analyst = AN.BroadcastAnalyst(enabled=not getattr(args, "no_analyst", False),
+                                           context_fn=self._analyst_context,
+                                           vision=not getattr(args, "no_vision_audit", False), log_fn=log,
+                                           scene=not getattr(args, "no_vision_audit", False))
+        self.score.listeners.append(self.analyst.on_point)
+        self.scene_link = E.SceneLink(self.slot_mgr, self.ball, self.analyst, log_fn=log)
+        self._last_insight_seq = 0
+        self._outage_t0 = None
         self.last_boxes = np.zeros((0, 4), np.float32)
         self.last_yolo_balls = np.zeros((0, 4), np.float32)
         self.last_kps = []
@@ -229,7 +244,7 @@ class PadelIQEngine:
     # ---------------------------------------------------------------- source
     def _on_point(self, ev):
         st, now = ev["score"], ev["t"]
-        line = (f"POINT {SC.TEAM_LABEL[ev['team']]}!{' GAME!' if ev.get('game') else ''}  "
+        line = (f"POINT {SC.TEAM_LABEL[ev['team']]}!{' SET!' if ev.get('set') else ' GAME!' if ev.get('game') else ''}  "
                 f"{st['points']['A']} : {st['points']['B']} | Games {st['games']['A']}-{st['games']['B']}")
         log(line + (f" (auto: {ev['reason']})" if ev["auto"] else " (manual)"))
         self.coach_feed.appendleft({
@@ -239,6 +254,40 @@ class PadelIQEngine:
 
     def score_point(self, team):
         return self.score.point(team, reason="web +1")
+
+    def _analyst_context(self):
+        return dict(E.build_analyst_context(self.slot_mgr, self.ball),
+                    match_s=round(time.time() - self.session_started_at))
+
+    def _note_camera(self, degraded):
+        """Render thread: bridge a camera glitch without touching score / calibration / statistics. When the
+        picture returns the rally timers skip the outage and the ball track restarts cleanly."""
+        now = time.time()
+        if degraded:
+            if self._outage_t0 is None:
+                self._outage_t0 = now
+            return
+        if self._outage_t0 is None:
+            return
+        gap, self._outage_t0 = now - self._outage_t0, None
+        self.score.shift_time(gap)
+        self.ball.reset_track()
+        log(f"Camera back after {gap:.2f}s - score, calibration and player statistics untouched.")
+
+    def state(self):
+        """Compact live state for overlays / external scoreboards (GET /api/state)."""
+        now = time.time()
+        cam = self.cam
+        return {"ok": True, "t": round(now, 3), "version": VERSION,
+                "score": self.score.state(now), "ball": self.ball.state(now),
+                "analyst": self.analyst.state(now),
+                "camera": {"status": cam.status if cam else "none", "reconnects": cam.reconnect_count if cam else 0,
+                           "fps": round(float(getattr(cam, "measured_fps", 0.0) or 0.0), 1) if cam else 0.0,
+                           "mode": getattr(cam, "mode", "") or None},
+                "ai": {"provider": getattr(self.detector, "provider", None),
+                       "inference_fps": round(self.infer_meter.rate, 1),
+                       "render_fps": round(self.render_meter.rate, 1)},
+                "calibration": {"state": self.review.state, "locked": self.calib_locked}}
 
     def toast(self, msg, secs=2.5):
         self._toast = (msg, time.time() + secs)
@@ -308,7 +357,9 @@ class PadelIQEngine:
                         new_cam = E.ThreadedLiveCamera(spec, stall_timeout=self.args.stall_timeout,
                                                        cam_width=self.args.cam_width, cam_height=self.args.cam_height,
                                                        cam_fps=self.args.cam_fps, exposure=self.exposure_pref,
-                                                       sport_exposure=self.args.sport_exposure)
+                                                       sport_exposure=self.args.sport_exposure,
+                                                       focus_lock=not getattr(self.args, "no_focus_lock", False),
+                                                       exposure_guard=not getattr(self.args, "no_exposure_guard", False))
                 except Exception as exc:
                     self.source_state = "ready" if had_cam else "error"
                     self.source_error = str(exc)
@@ -542,7 +593,8 @@ class PadelIQEngine:
                 self.corners, self.H = rv.corners.copy(), H
                 self.slot_mgr.set_homography(
                     H, floor_mask=ai.last_floor_mask, floor_top_y=rv.info.get("floor_top_y", ai.last_floor_top_y),
-                    floor_bottom_y=rv.info.get("floor_bottom_y"), occluder_bottom_y=rv.info.get("occluder_bottom_y")
+                    floor_bottom_y=rv.info.get("floor_bottom_y"), occluder_bottom_y=rv.info.get("occluder_bottom_y"),
+                    turf_lab=rv.info.get("lab_median"),
                 )
                 if rv.drag_idx is None and not rv.info.get("provisional"):
                     self.slot_mgr.reset_players()
@@ -701,11 +753,13 @@ class PadelIQEngine:
                     self.last_boxes, self.last_yolo_balls = boxes, self.detector.last_balls
                     self.last_kps, self.last_det_ts = self.detector.last_keypoints, ts
                 self.infer_latency_ms = 0.8 * self.infer_latency_ms + 0.2 * (time.perf_counter() - t0) * 1000
+                # read-only candidate filtering + clothing signatures outside the lock; only the short identity
+                # assignment is serialised with the render thread
+                prep = self.slot_mgr.prepare_detections(boxes, now=ts, keypoints=self.detector.last_keypoints,
+                                                        frame_shape=canvas.shape, frame=canvas)
                 with self.lock:
                     if cam is self.cam and epoch == self.epoch:
-                        self.slot_mgr.update_detections(
-                            boxes, now=ts, keypoints=self.detector.last_keypoints, frame_shape=canvas.shape
-                        )
+                        self.slot_mgr.commit_detections(prep)
                         if self.slot_mgr.wants_full_frame(ts):
                             self.detector.full_frame_next = True
                 self.frames_inferred += 1
@@ -725,6 +779,7 @@ class PadelIQEngine:
         idle_dt = 1.0 / IDLE_RENDER_FPS
         last_fid, last_canvas, last_cam, last_ts = -1, None, None, 0.0
         last_render = 0.0
+        hud_buf = None
         while self.running:
             try:
                 cam = self.cam
@@ -757,7 +812,10 @@ class PadelIQEngine:
                     self.render_ms = 0.8 * self.render_ms + 0.2 * (time.perf_counter() - t0) * 1000
                     continue
                 if last_canvas is not None:
-                    hud = last_canvas.copy()
+                    if hud_buf is None or hud_buf.shape != last_canvas.shape:
+                        hud_buf = np.empty_like(last_canvas)
+                    np.copyto(hud_buf, last_canvas)            # reusable HUD frame: no allocation per tick
+                    hud = hud_buf
                 else:
                     hud = E.placeholder_frame()
                 degraded = cam is None or cam.is_degraded
@@ -769,10 +827,12 @@ class PadelIQEngine:
                     detail = f"No frames for {cam.seconds_since_frame:.1f}s | attempt #{max(1, cam.reconnect_count)}"
                 with self.lock:
                     have_geo = last_canvas is not None and self.canvas_shape == last_canvas.shape[:2]
+                    self._note_camera(degraded and cam is not None and cam.frame_id > 0)
                     if have_geo:
                         self._sync_review()
                         if self.review.state == "confirmed" and not degraded:
-                            self.score.update_from_ball(self.ball)
+                            E.update_match(self.slot_mgr, self.ball, self.score)
+                            self.scene_link.tick(last_canvas, self.applied_version, True, corners=self.corners)
                     E.render_live_hud(hud, self.slot_mgr if have_geo else None, self.corners if have_geo else None,
                                       self.infer_meter.rate, H=self.H,
                                       source_label=self.spec.label if self.spec else "starting",
@@ -780,7 +840,11 @@ class PadelIQEngine:
                                       ball=self.ball if have_geo else None,
                                       review=self.review if have_geo else None, web=True,
                                       held=last_canvas is not None, locked=self.calib_locked,
-                                      toast=self.toast_text(), score=self.score)
+                                      toast=self.toast_text(), score=self.score,
+                                      frame_ts=last_ts if (have_geo and not degraded) else None,
+                                      ticker=self.analyst.ticker(), display_fps=self.render_meter.rate)
+                    if have_geo and not degraded and self.review.state == "confirmed":
+                        self.analyst.offer_frame(hud, self.scene_link.meta)   # a copy only when a snapshot is due
                 # Encoded once per render tick; every MJPEG viewer / projector tab shares these bytes.
                 ok, buf = cv2.imencode(".jpg", hud, self._jpeg_params)
                 if ok:
@@ -851,6 +915,13 @@ class PadelIQEngine:
                                 "session_s": round(now - self.session_started_at, 1),
                                 "player": f"P{p.slot_id}", "text": tip,
                                 "speed_ms": round(p.instant_speed_ms, 2), "stability_pct": round(p.stability_pct, 1)})
+                ins = self.analyst.current
+                if ins is not None and ins["seq"] != self._last_insight_seq:
+                    self._last_insight_seq = ins["seq"]
+                    self.coach_feed.appendleft({
+                        "t": round(ins["t"], 2), "time": datetime.fromtimestamp(ins["t"]).strftime("%H:%M:%S"),
+                        "session_s": round(ins["t"] - self.session_started_at, 1), "player": "AI",
+                        "text": ins["text"], "speed_ms": None, "stability_pct": None, "source": ins["source"]})
                 sysinfo = {"cpu_pct": None, "ram_pct": None, "process_mb": None}
                 if psutil:
                     sysinfo["cpu_pct"] = _safe(lambda: psutil.cpu_percent(None))
@@ -873,8 +944,9 @@ class PadelIQEngine:
         tracked = p.smoothed_pos_m is not None
         pos = p.smoothed_pos_m if tracked else None
         return {
-            "id": f"P{p.slot_id}", "slot": p.slot_id,
+            "id": f"P{p.slot_id}", "slot": p.slot_id, "team": p.team,
             "color": "#%02x%02x%02x" % tuple(reversed(E.SLOT_COLORS[p.slot_id])),
+            "hits": int(p.hits), "attack_pct": round(p.attack_pct, 1),
             "active": bool(p.is_active(now)), "tracked": bool(tracked),
             "speed_ms": round(p.instant_speed_ms, 2), "speed_kmh": round(p.instant_speed_ms * 3.6, 1),
             "avg_speed_ms": round(p.avg_speed_ms, 2), "avg_speed_kmh": round(p.avg_speed_ms * 3.6, 1),
@@ -891,6 +963,10 @@ class PadelIQEngine:
         now = time.time()
         with self.lock:
             players = [self.player_dict(p, now) for p in self.slot_mgr.players.values()]
+            teams = self.slot_mgr.team_stats()
+            for t in teams:
+                d = self.slot_mgr.teammate_distance(t, now)
+                teams[t]["pair_distance_m"] = None if d is None else round(d, 1)
             heat = None
             if include_heatmap:
                 grid = sum(p.heat for p in self.slot_mgr.players.values())
@@ -899,9 +975,9 @@ class PadelIQEngine:
                         "max_s": round(mx, 2),
                         "values": (np.round(grid / mx, 3) if mx > 0 else grid).flatten().tolist()}
         return {"t": round(now, 3), "session_s": round(now - self.session_started_at, 1),
-                "players": players, "heatmap": heat, "coach_feed": list(self.coach_feed)[:30],
+                "players": players, "teams": teams, "heatmap": heat, "coach_feed": list(self.coach_feed)[:30],
                 "ball": self.ball.state(now), "calibration_review": self.review.status(),
-                "score": self.score.state(now), "status": self.status()}
+                "score": self.score.state(now), "analyst": self.analyst.state(now), "status": self.status()}
 
     def status(self):
         cam = self.cam
@@ -915,6 +991,8 @@ class PadelIQEngine:
                        "camera_status": cam.status if cam else "none",
                        "seconds_since_frame": None if not cam or cam.frame_id == 0 else round(cam.seconds_since_frame, 2),
                        "reconnects": cam.reconnect_count if cam else 0,
+                       "last_outage_s": _safe(lambda: round(cam.last_outage_s, 2)) if cam else None,
+                       "measured_fps": round(float(getattr(cam, "measured_fps", 0.0) or 0.0), 1) if cam else 0,
                        "native_fps": round(cam.native_fps, 2) if cam else 0},
             "mobile": self.mobile.status(include_token=False),
             "camera": {"exposure": dict(cam.exposure_info) if cam is not None and cam.kind == "webcam"
@@ -923,6 +1001,10 @@ class PadelIQEngine:
             "failover": {"on_alternate": self.failover_on_alt, "primary": E._redact_url(str(self.failover_primary)),
                          "alternate": self.args.failover_source or "sim / webcam"},
             "ai": self.detector.backend_info,
+            "analyst": {"mode": self.analyst.mode, "enabled": self.analyst.enabled,
+                        "openai_configured": self.analyst.openai_configured,
+                        "gemini_configured": self.analyst.gemini_configured,
+                        "vision_enabled": self.analyst.vision_enabled},
             "pipeline": {"capture_fps": round(self.capture_meter.rate, 1),
                          "inference_fps": round(self.infer_meter.rate, 1),
                          "render_fps": round(self.render_meter.rate, 1),
@@ -971,6 +1053,7 @@ class PadelIQEngine:
 
     def shutdown(self):
         self.running = False
+        self.analyst.stop()
         self.ball_worker.stop()
         if self.cam:
             self.cam.release()
@@ -1090,6 +1173,7 @@ def build_report(engine):
         "source": st["source"], "calibration": st["calibration"],
         "players": [{k: v for k, v in p.items() if k not in ("trail_m",)} for p in players],
         "court_dominance": zones,
+        "teams": tel["teams"], "score": tel["score"],
         "ball": {k: tel["ball"][k] for k in ("total_shots", "visibility_pct", "speed_kmh")},
         "coach_feed": tel["coach_feed"],
         "system_health": {"pipeline": st["pipeline"], "system": st["system"], "errors": st["errors"],
@@ -1236,6 +1320,10 @@ def create_app(engine):
     def status():
         return engine.status()
 
+    @app.get("/api/state")
+    def state():
+        return engine.state()
+
     @app.get("/api/telemetry")
     def telemetry():
         return engine.telemetry()
@@ -1363,6 +1451,16 @@ def create_app(engine):
             body = {}
         engine.score.auto = bool((body or {}).get("enabled", not engine.score.auto))
         return {"ok": True, "auto": engine.score.auto}
+
+    @app.post("/api/score/golden")
+    async def score_golden(request: Request):
+        """{"enabled": true|false} golden point at 40-40 (default) or advantage scoring."""
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        on = engine.score.set_golden_point(bool((body or {}).get("enabled", not engine.score.golden_point)))
+        return {"ok": True, "golden_point": on, "score": engine.score.state()}
 
     @app.post("/api/camera/rotate")
     async def camera_rotate(request: Request):
@@ -1512,6 +1610,9 @@ def main(argv=None):
     ap.add_argument("--hud", default="compact", choices=["compact", "full"])
     ap.add_argument("--ai-backend", default="auto", choices=["auto", "openvino", "pytorch"],
                     help="auto = OpenVINO detection + pose with PyTorch fallback")
+    ap.add_argument("--ai-provider", default="auto", choices=["auto"] + list(CG.PoseCourtDetector.PROVIDERS),
+                    help="execution provider: auto = fastest stable one from the hardware benchmark, or force one")
+    ap.add_argument("--rebenchmark", action="store_true", help="re-run the GPU / CPU hardware benchmark at startup")
     ap.add_argument("--pose-stride", type=int, default=2, help="fresh pose every N AI ticks per player (1 = every tick)")
     ap.add_argument("--no-roi", action="store_true", help="always run detection on the full frame")
     ap.add_argument("--exposure", default="auto", choices=list(E.EXPOSURE_MODES),
@@ -1530,6 +1631,13 @@ def main(argv=None):
     ap.add_argument("--hud-min-height", type=int, default=720)
     ap.add_argument("--stall-timeout", type=float, default=E.STALL_TIMEOUT_S)
     ap.add_argument("--open-browser", action="store_true")
+    ap.add_argument("--no-analyst", action="store_true",
+                    help="disable the background AI analyst (Gemini / OpenAI / local broadcast insights)")
+    ap.add_argument("--no-vision-audit", action="store_true",
+                    help="analyst: never send court snapshots to the cloud (ticker text only)")
+    ap.add_argument("--no-focus-lock", action="store_true", help="webcams: keep continuous autofocus")
+    ap.add_argument("--no-exposure-guard", action="store_true",
+                    help="webcams: never cap the shutter automatically in dim light")
     args = ap.parse_args(argv)
     args.render_fps = float(np.clip(args.render_fps, 1, 60))
 
@@ -1547,6 +1655,8 @@ def main(argv=None):
     app = create_app(engine)
     url = f"http://{'localhost' if args.host in ('0.0.0.0', '127.0.0.1') else args.host}:{args.port}"
     log(f"PadelIQ Enterprise Command Center -> {url}")
+    an = engine.analyst
+    log(E.analyst_banner(an))
     if args.open_browser:
         threading.Timer(2.5, lambda: webbrowser.open(url)).start()
     try:

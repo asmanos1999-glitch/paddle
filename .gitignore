@@ -13,7 +13,10 @@ venv/
 # Databases
 *.sqlite*
 
-# Secrets / certificates
+# Secrets / certificates (the OpenAI key lives ONLY in the untracked .env - never in code or tracked files)
+.env
+.env.*
+!.env.example
 *.pem
 certs/
 
@@ -21,6 +24,8 @@ certs/
 yolov8m.pt
 
 # Machine-local config & state
+hardware_profile.json
+.ov_cache/
 webcam_profiles.json
 live_court_calibration.json
 esp32_ip.txt
@@ -28,3 +33,7 @@ rtsp_url.txt
 youtube_url.txt
 mobile_court_calibration.json
 recovered_mobile/
+
+# Local backups & machine-local portal address
+backups/
+portal_url.txt

@@ -37,11 +37,14 @@ echo ----------------------------------------------------------
 echo   [7] Auto-detect source             (ESP32 / webcam / video)
 echo   [8] Run headless smoke test        (--test-run 100)
 echo   [9] Auto-calibrate the demo court  (from court lines)
+echo   [H] Hardware benchmark             (GPU vs CPU YOLO latency, locks the fastest provider)
+echo   [E] 1-hour endurance run           (headless soak: memory / FPS report every minute)
+echo   [T] Run all unit tests
 echo   [Q] Quit
 echo ----------------------------------------------------------
-echo   Desktop keys: [C] calibrate [L] lock [R] rotate 90 [E] shutter [F] fullscreen
+echo   Desktop keys: [C] calibrate [L] lock [R] rotate 90 [E] shutter [O] re-focus [F] fullscreen
 echo                 [F12] failover [M] QR portal [S] record [X] reset [Q] quit
-echo   Score:        [1] +1 Team A (P1-P2)  [2] +1 Team B (P3-P4)  [0] reset score
+echo   Score:        [1] +1 Team A (P1-P2)  [2] +1 Team B (P3-P4)  [U] undo  [0] reset  [G] golden/advantage
 echo ==========================================================
 set "CHOICE="
 set /p "CHOICE=Select an option: "
@@ -61,6 +64,9 @@ if /i "!CHOICE!"=="6" goto sim
 if /i "!CHOICE!"=="7" goto auto
 if /i "!CHOICE!"=="8" goto smoketest
 if /i "!CHOICE!"=="9" goto autocal
+if /i "!CHOICE!"=="h" goto hardware
+if /i "!CHOICE!"=="e" goto soak
+if /i "!CHOICE!"=="t" goto unittests
 if /i "!CHOICE!"=="q" goto end
 goto menu
 
@@ -172,6 +178,22 @@ if not "!RC!"=="0" (
     echo.
     echo [PASSED] Smoke test OK - screenshot saved as live_hud_verified.jpg
 )
+goto done
+
+:hardware
+%PY% padeliq_hardware.py --rebenchmark
+set "RC=!errorlevel!"
+goto done
+
+:soak
+echo Headless endurance run on the simulated live stream (Ctrl+C stops it early).
+%PY% padeliq_live_stream.py --source sim --soak-seconds 3600 --soak-report 60
+set "RC=!errorlevel!"
+goto done
+
+:unittests
+%PY% -m unittest test_padeliq_reid test_padeliq_score test_padeliq_ai_analyst test_padeliq_hud_endurance test_padeliq_camera_hardware
+set "RC=!errorlevel!"
 goto done
 
 :done
